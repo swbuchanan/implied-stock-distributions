@@ -10,8 +10,8 @@ strike is held out, the curve is fitted to the rest, and the fitted price at
 the held-out strikes is compared with the quoted one in units of the quote's
 own half-spread. A penalty that is too small chases the bid-ask noise and
 prices held-out strikes badly; one that is too large cannot follow the
-smile. Nothing about the realised outcome enters, so the selection is
-independent of the evaluation that follows.
+smile. Realised outcomes are excluded. Tuning can still depend on quotes
+from the evaluation period.
 
 Three things that make the comparison across folds honest
 ---------------------------------------------------------
@@ -55,7 +55,6 @@ from .config import (
     MIN_QUOTES_FOR_SPLINE,
     ROUGHNESS_PENALTY_DEFAULT,
     ROUGHNESS_PENALTY_GRID,
-    SELECTED_PENALTY_PATH,
 )
 from .errors import ChainError
 from .fitting import (
@@ -266,7 +265,8 @@ def select_roughness_penalty(
 def save_selected_penalty(
     penalty: float,
     summary: pd.DataFrame | None = None,
-    path: Path = SELECTED_PENALTY_PATH,
+    *,
+    path: Path,
 ) -> Path:
     """Record the cross-validated penalty, and the CV curve behind it.
 
@@ -297,7 +297,7 @@ def save_selected_penalty(
 
 
 def load_selected_penalty(
-    path: Path = SELECTED_PENALTY_PATH,
+    path: Path,
     default: float = ROUGHNESS_PENALTY_DEFAULT,
 ) -> tuple[float, bool]:
     """Read the saved penalty, returning ``(value, is_default)``.

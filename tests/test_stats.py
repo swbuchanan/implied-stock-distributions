@@ -92,28 +92,30 @@ def test_pit_calibration_passes_uniform_values():
     result = pit_calibration((np.arange(n) + 0.5) / n)
 
     assert result["mean"] == pytest.approx(0.5, abs=1e-12)
-    assert result["variance_ratio"] == pytest.approx(1.0, abs=1e-5)
+    assert result["squared_distance_ratio"] == pytest.approx(1.0, abs=1e-5)
     assert result["share_below_10pct"] == pytest.approx(0.1, abs=1e-12)
-    for name in ("mean", "variance_ratio", "share_below_10pct"):
+    for name in ("mean", "squared_distance_ratio", "share_below_10pct"):
         assert result[f"{name}_p_value"] > 0.05, name
     assert (
         result["share_below_10pct_lower"] < 0.1 < result["share_below_10pct_upper"]
     )
 
 
-def test_pit_calibration_reads_a_risk_neutral_forecast():
-    """The shape a risk-neutral density should show against outcomes.
+def test_squared_distance_includes_location_error():
+    values = np.array([0.6, 0.8])
+    result = pit_calibration(values)
+    expected = 12 * (values.var() + (values.mean() - 0.5) ** 2)
+    assert result["squared_distance_ratio"] == pytest.approx(expected)
 
-    Outcomes land high (equity premium), cluster toward the middle relative
-    to the forecast's width (variance premium) and rarely in the bottom
-    decile (crash premium). Each number must point the right way.
-    """
+
+def test_pit_calibration_detects_shifted_central_values():
     generator = np.random.default_rng(9)
     values = generator.beta(2.4, 1.8, size=3000)
 
     result = pit_calibration(values)
     assert result["mean"] > 0.5 and result["mean_p_value"] < 1e-6
-    assert result["variance_ratio"] < 1 and result["variance_ratio_p_value"] < 1e-6
+    assert result["squared_distance_ratio"] < 1
+    assert result["squared_distance_ratio_p_value"] < 1e-6
     assert result["share_below_10pct_upper"] < 0.1
     assert result["share_below_10pct_p_value"] < 1e-6
 
@@ -126,7 +128,8 @@ def test_pit_calibration_separates_location_from_width():
 
     result = pit_calibration(values)
     assert result["mean_p_value"] > 0.01
-    assert result["variance_ratio"] > 1 and result["variance_ratio_p_value"] < 1e-6
+    assert result["squared_distance_ratio"] > 1
+    assert result["squared_distance_ratio_p_value"] < 1e-6
 
 
 def test_skill_score_signs():
@@ -155,4 +158,4 @@ def test_lowest_decile_interval_is_clopper_pearson(in_tail):
 def test_identical_pits_give_no_spread_test():
     result = pit_calibration(np.full(20, 0.5))
     assert np.isnan(result["mean_p_value"])
-    assert np.isnan(result["variance_ratio_p_value"])
+    assert np.isnan(result["squared_distance_ratio_p_value"])

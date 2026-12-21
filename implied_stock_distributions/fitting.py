@@ -15,10 +15,10 @@ roughness penalty, subject to constraints that make the fitted curve a
 complete probability distribution on ``0 <= S_T <= x_upper * F``:
 
     g(0) = 1,   g'(0) = -1,   g(x_upper) = 0,   g'(x_upper) = 0,
-    g'' >= 0 everywhere.
+    g'' >= 0 everywhere,   g''(0) = g''(x_upper) = 0.
 
-In words: a convex curve pinned at both ends. Nothing else is imposed,
-because nothing else is needed. A convex curve lies above its tangents, which
+Zero endpoint density is an extra tail assumption retained for comparability.
+A convex curve lies above its tangents, which
 here are ``1 - x`` at zero and ``0`` at ``x_upper``, so ``g >= max(1 - x, 0)``
 follows; and its slope rises monotonically from ``-1`` to ``0``, so
 ``-1 <= g' <= 0`` follows too. The cubic spline's ``g''`` is linear between
@@ -345,11 +345,16 @@ def _solve_with_cvxpy(program, roughness_penalty):
     # ``solver_inaccurate``, so cvxpy's warning about it is only noise.
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Solution may be inaccurate")
-        problem.solve(solver=cp.CLARABEL)
+        try:
+            problem.solve(solver=cp.CLARABEL)
+        except cp.error.SolverError as exc:
+            raise SolverError(f"Spline optimisation failed: {exc}") from exc
 
     if problem.status not in {cp.OPTIMAL, cp.OPTIMAL_INACCURATE}:
         raise SolverError(f"Spline optimisation failed: {problem.status}")
 
+    if coefficients.value is None or not np.isfinite(problem.value):
+        raise SolverError("Missing or nonfinite spline solution")
     return (
         np.asarray(coefficients.value).ravel(),
         str(problem.status),
@@ -360,11 +365,8 @@ def _solve_with_cvxpy(program, roughness_penalty):
 def constraint_bounds(program: dict):
     """The shape restrictions as ``lower <= A c <= upper``.
 
-    Four boundary equalities and convexity at every breakpoint: a convex
-    curve pinned at both ends. The bounds on ``g`` and ``g'`` at interior
-    breakpoints follow from these (see the module docstring), so they are
-    not imposed; doing so added about four constraint rows for every one
-    kept and changed the fitted curves by less than 1e-9 of the forward.
+    Four value and slope equalities imply the interior bounds under
+    convexity. Zero curvature at both ends is a separate tail convention.
     """
     values = program["value_basis"]
     slopes = program["first_basis"]
@@ -384,14 +386,58 @@ def constraint_bounds(program: dict):
     lower = np.concatenate([boundary_values, np.zeros(n)])          # g'' >= 0
     upper = np.concatenate([boundary_values, np.full(n, np.inf)])
 
+    upper[[4, -1]] = 0.0  # zero density at both endpoints
     return matrix, lower, upper
 
 
-def solve_call_spline_program(program: dict, roughness_penalty: float):
-    """Solve an assembled program; return coefficients, status and objective."""
+# Normalised units. Differentiating twice on closely spaced strikes
+# amplifies coefficient round-off more than evaluating prices or the CDF.
+BOUND_TOLERANCE = 1e-7
+CURVATURE_TOLERANCE = 1e-5
+
+
+def _verify_solution(program, coefficients):
+    """Measure violations on the raw cubic, before any grid clipping."""
+    values = program["value_basis"] @ coefficients
+    slopes = program["first_basis"] @ coefficients
+    curvature = program["second_basis"] @ coefficients
+    boundary = np.array([values[0] - 1, values[-1], slopes[0] + 1, slopes[-1]])
+    prices = program["basis_matrix"] @ coefficients
+    residuals = (prices - program["observed_y"]) / program["error_scale"]
+    diagnostics = {
+        "max_boundary_error": float(np.abs(boundary).max()),
+        "max_endpoint_curvature": float(np.abs(curvature[[0, -1]]).max()),
+        "min_knot_curvature": float(curvature.min()),
+        "min_cdf_increment": float(np.diff(slopes).min()),
+        "max_standardized_residual": float(np.abs(residuals).max()),
+    }
+    # A quote is noisy, so a spread miss is a diagnostic. A nonfinite
+    # price or a breach of the model's price bounds invalidates the fit.
+    intrinsic = np.maximum(1 - program["observed_x"], 0)
+    if (
+        not np.isfinite(list(diagnostics.values())).all()
+        or diagnostics["max_boundary_error"] > BOUND_TOLERANCE
+        or diagnostics["max_endpoint_curvature"] > CURVATURE_TOLERANCE
+        or diagnostics["min_knot_curvature"] < -CURVATURE_TOLERANCE
+        or diagnostics["min_cdf_increment"] < -BOUND_TOLERANCE
+        or np.any(prices < intrinsic - BOUND_TOLERANCE)
+        or np.any(prices > 1 + BOUND_TOLERANCE)
+    ):
+        raise SolverError(f"Unverified spline solution: {diagnostics}")
+    return diagnostics
+
+
+def solve_call_spline_program(
+    program: dict, roughness_penalty: float, *, return_diagnostics: bool = False
+):
+    """Return verified coefficients, status, objective and optionally diagnostics."""
     if roughness_penalty < 0:
         raise ValueError("roughness_penalty must be non-negative.")
-    return _solve_with_cvxpy(program, roughness_penalty)
+    solution = _solve_with_cvxpy(program, roughness_penalty)
+    diagnostics = _verify_solution(program, solution[0])
+    if return_diagnostics:
+        return (*solution, diagnostics)
+    return solution
 
 
 # --------------------------------------------------------------------------
@@ -505,8 +551,8 @@ def fit_shape_constrained_call_spline(
         knot_x=knot_x,
     )
 
-    coefficients, status, objective_value = solve_call_spline_program(
-        program, roughness_penalty
+    coefficients, status, objective_value, diagnostics = solve_call_spline_program(
+        program, roughness_penalty, return_diagnostics=True
     )
 
     spline = BSpline(
@@ -553,6 +599,7 @@ def fit_shape_constrained_call_spline(
         "mass_above_traded": float(mass_above_traded),
         "extrapolated_mass": float(mass_below_traded + mass_above_traded),
         "objective_value": float(objective_value),
+        "raw_diagnostics": diagnostics,
         "solver_status": status,
         "solver_inaccurate": "inaccurate" in str(status).lower(),
     }
@@ -567,8 +614,7 @@ def construct_risk_neutral_distribution_from_spline(
 
     The returned ``mass`` and ``mean`` are diagnostics, not corrections:
     the constraint set makes them exactly one and exactly the forward, so a
-    departure indicates a solver problem rather than something to normalise
-    away.
+    departure on the tabulated grid can include quadrature error.
 
     Parameters
     ----------

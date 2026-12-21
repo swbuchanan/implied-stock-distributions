@@ -21,14 +21,15 @@ PROJECT_ROOT = PACKAGE_DIR.parent
 
 DATA_DIR = PROJECT_ROOT / "data"
 SPX_RAW_DIR = DATA_DIR / "raw" / "SPX"
-SPX_PROCESSED_DIR = DATA_DIR / "processed" / "SPX"
-PROCESSED_DIR = DATA_DIR / "processed"
-EXTERNAL_DIR = DATA_DIR / "external"
+CACHE_DIR = DATA_DIR / "cache"
 
-CHAIN_CATALOG_PATH = SPX_PROCESSED_DIR / "chain_catalog.parquet"
-SET_VALUES_PATH = PROCESSED_DIR / "cboe_spx_set_values.parquet"
-CACHED_DENSITY_DIR = PROCESSED_DIR / "cached_densities"
-SELECTED_PENALTY_PATH = PROCESSED_DIR / "selected_roughness_penalty.json"
+
+def dataset_root(source: str) -> Path:
+    """Require an explicit choice, including in the analysis notebook."""
+    if source not in ("synthetic", "licensed"):
+        raise ValueError("Set ISD_DATASET to synthetic or licensed.")
+    return DATA_DIR / source
+
 
 CHAIN_COLUMNS = [
     "data_date",
@@ -130,7 +131,7 @@ PARITY_USE_SPREAD_WEIGHTS = True
 # The value is chosen by cross-validation (`selection.select_roughness_penalty`
 # over ROUGHNESS_PENALTY_GRID below) and passed explicitly to every fit; the
 # notebook and the demo both do this. `selection.save_selected_penalty`
-# records the choice in SELECTED_PENALTY_PATH, and
+# records the choice in the analysis cache, and
 # `selection.load_selected_penalty` reads it back, falling back to this
 # default only when nothing has been saved.
 ROUGHNESS_PENALTY_DEFAULT = 100.0
@@ -218,13 +219,6 @@ CBOE_VIX_INDEX = "VIX"
 SHILLER_SP500_CSV_URL = (
     "https://raw.githubusercontent.com/datasets/s-and-p-500/main/data/data.csv"
 )
-
-EXTERNAL_CACHE_PATHS = {
-    "short_rate": EXTERNAL_DIR / "fred_short_rates.parquet",
-    "skew": EXTERNAL_DIR / "cboe_skew.parquet",
-    "vix": EXTERNAL_DIR / "cboe_vix.parquet",
-    "dividend_yield": EXTERNAL_DIR / "shiller_sp500.parquet",
-}
 
 # Buckets for the conditioning check: if chains fail the parity gates more
 # often when volatility is high, the whole evaluation is conditioned on

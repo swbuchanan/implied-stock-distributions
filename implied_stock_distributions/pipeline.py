@@ -109,6 +109,9 @@ def score_chain(chain, realized_value: float, roughness_penalty: float) -> dict:
         "realized_value": realized_value,
         "n_quotes": fit["n_quotes"],
         "solver_inaccurate": fit["solver_inaccurate"],
+        **fit["raw_diagnostics"],
+        "grid_mass_error": constrained["mass"] - 1,
+        "grid_mean_error": constrained["mean"] / forward - 1,
         "mass_below_traded": fit["mass_below_traded"],
         "mass_above_traded": fit["mass_above_traded"],
 

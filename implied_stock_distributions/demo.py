@@ -48,13 +48,10 @@ from .pipeline import score_chain
 from .selection import select_roughness_penalty
 from .smoothing import baseline_diagnostics
 from .stats import (
-    block_bootstrap_mean,
-    diebold_mariano,
     effective_sample_size,
-    months_spanned,
+    interval_summary,
     non_overlapping_panel,
     pit_calibration,
-    pooled_hac_lag,
     skill_score,
 )
 from .synthetic import SyntheticMarket, generate_sample
@@ -87,7 +84,8 @@ def score_chains(chains, settlement, models, roughness_penalty, verbose=True):
     rows, cached, failures = [], [], []
     started = time.time()
 
-    for index, (key, chain) in enumerate(chains, start=1):
+    ordered = sorted(chains, key=lambda item: (item[0][0], item[0][2], item[0][1]))
+    for index, (key, chain) in enumerate(ordered, start=1):
         data_date, expiration, target = key
 
         if verbose and index % 50 == 0:
@@ -127,6 +125,7 @@ def score_chains(chains, settlement, models, roughness_penalty, verbose=True):
             "data_date": data_date,
             "expiration_date": expiration,
             "target_dte_days": int(target),
+            "settlement_date": expiration,
             "actual_dte": (expiration - data_date).days,
             "year": data_date.year,
             **result["scores"],
@@ -162,11 +161,7 @@ def run(max_chains: int = 240, months: int = 14, seed: int = 20260903,
 
     if max_chains and len(chains) > max_chains:
         # Thin by observation DATE, keeping every horizon observed on a kept
-        # date. Thinning the flat list instead would leave about one row per
-        # date, and the pooled HAC lag -- which is a lag in rows, and whose
-        # whole point is that each date contributes several of them -- would
-        # then be computed against a panel that no longer has the structure
-        # the real one has.
+        # date. The retained dates are no longer consecutive sessions.
         dates = sorted({key[0] for key, _ in chains})
         step = max(1, len(chains) // max_chains)
         keep = set(dates[::step])
@@ -197,7 +192,6 @@ def run(max_chains: int = 240, months: int = 14, seed: int = 20260903,
     print(f"  {size['rows']} chains scored, {len(failures)} dropped")
     print(f"  {size['distinct_expirations']} distinct expirations "
           f"({size['rows_per_expiration']:.1f} rows each)")
-    print("  The second number is what governs every standard error below.")
 
     print()
     print("=" * 68)
@@ -216,7 +210,7 @@ def run(max_chains: int = 240, months: int = 14, seed: int = 20260903,
     print("SCORES  (mean relative CRPS; lower is better)")
     print("=" * 68)
     methods = {
-        "relative_crps_truth": "True density (the floor)",
+        "relative_crps_truth": "Generating Q density",
         "relative_crps_constrained": "Shape-constrained",
         "relative_crps_iv": "IV smoothing",
         "relative_crps_lognormal": "Lognormal at ATM vol",
@@ -245,41 +239,31 @@ def run(max_chains: int = 240, months: int = 14, seed: int = 20260903,
 
     print()
     print("=" * 68)
-    print("IS THE DIFFERENCE REAL?")
-    print("=" * 68)
-    lag = pooled_hac_lag(scores)
-    dm = diebold_mariano(
-        scores["relative_crps_iv"], scores["relative_crps_constrained"],
-        lag=lag, names=("IV smoothing", "Shape-constrained"),
-    )
-    print(f"  Pooled Diebold-Mariano, HAC lag {lag} ROWS "
-          f"(= {lag / (size['rows'] / scores['data_date'].nunique()):.0f} days "
-          f"x {size['rows'] / scores['data_date'].nunique():.0f} rows/date)")
-    print(f"    mean difference {dm['mean_difference']:+.6f}, "
-          f"NW se {dm['newey_west_standard_error']:.6f}, p = {dm['p_value']:.4f}")
-    print(f"    variance inflation over naive: {dm['variance_inflation']:.1f}x")
-
-    bootstrap = block_bootstrap_mean(
-        scores["relative_crps_iv"] - scores["relative_crps_constrained"],
-        scores["expiration_date"].astype(str),
-    )
-    print(f"  Block bootstrap over {bootstrap['n_blocks']} expirations: "
-          f"{bootstrap['mean']:+.6f} "
-          f"[{bootstrap['lower']:+.6f}, {bootstrap['upper']:+.6f}]")
+    difference = scores["relative_crps_iv"] - scores["relative_crps_constrained"]
+    print(f"Mean paired gap (IV minus constrained) {difference.mean():+.6f}")
+    print("Short, subsampled panel. Paired score inference omitted.")
 
     print()
     print("=" * 68)
     print("CALIBRATION  (non-overlapping forecasts of each horizon)")
     print("=" * 68)
-    print("  Calibrated: mean PIT 0.5, variance ratio 1, 10% in the lowest decile.")
+    print("  Uniform targets 0.5, 1 and 10%. Exploratory tests assume independence.")
+    print("  Disjoint windows do not guarantee it. Small-sample p-values are fragile.")
     for horizon in sorted(scores["target_dte_days"].unique()):
         panel = non_overlapping_panel(scores, int(horizon))
+        audit = interval_summary(scores, int(horizon))
+        before, after = audit["before"], audit["after"]
+        print(f"  {horizon}-day overlaps {before['overlaps']} -> {after['overlaps']}, "
+              f"mean DTE {before['mean_dte']:.2f} -> {after['mean_dte']:.2f}, "
+              f"rows {before['n']} -> {after['n']}")
+        if len(panel) < 2:
+            continue
         result = pit_calibration(panel["pit_constrained"])
-        print(f"  {int(horizon):>3}-day, every {months_spanned(horizon)} month(s), "
+        print(f"  {int(horizon):>3}-day, "
               f"n = {result['n_observations']:>3}: "
               f"mean {result['mean']:.3f} (p {result['mean_p_value']:.2f}), "
-              f"variance ratio {result['variance_ratio']:.2f} "
-              f"(p {result['variance_ratio_p_value']:.2f}), "
+              f"squared distance ratio {result['squared_distance_ratio']:.2f} "
+              f"(p {result['squared_distance_ratio_p_value']:.2f}), "
               f"lowest decile {result['share_below_10pct']:.0%} "
               f"[{result['share_below_10pct_lower']:.0%}, "
               f"{result['share_below_10pct_upper']:.0%}]")

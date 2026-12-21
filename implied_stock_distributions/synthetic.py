@@ -59,7 +59,7 @@ rather than passing trivially.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -68,11 +68,11 @@ from scipy import stats
 
 from .config import (
     AM_SETTLEMENT_DAY_ADJUSTMENT,
-    DATA_DIR,
     DAY_COUNT_DAYS_PER_YEAR,
     TARGET_DTES,
+    dataset_root,
 )
-from .data_access import catalog_path
+from .datasets import DatasetWriter
 
 __all__ = [
     "MixtureModel",
@@ -395,6 +395,7 @@ def build_chain(
     chain["volume"] = 100
     chain["open_interest"] = 1000
     chain["source_file"] = "synthetic"
+    chain.attrs["source"] = "synthetic"
     chain["option_key"] = (
         data_date.strftime("%Y%m%d")
         + "_" + expiration_date.strftime("%Y%m%d")
@@ -412,8 +413,8 @@ def generate_sample(market: SyntheticMarket | None = None):
     -------
     tuple[list[tuple[tuple, pandas.DataFrame]], pandas.DataFrame, dict]
         ``(chains, settlement_values, truth)`` where ``chains`` is what
-        ``data_access.iter_chains`` yields, ``settlement_values`` is what
-        ``load_settlement_values`` returns, and ``truth`` carries the
+        ``data_access.iter_chains`` yields, ``settlement_values`` is the SET
+        table returned by ``datasets.load_dataset``, and ``truth`` carries the
         generating model per chain plus the gamma the outcomes were drawn
         with.
     """
@@ -499,6 +500,7 @@ def generate_sample(market: SyntheticMarket | None = None):
         })
 
     settlement_values = pd.DataFrame(settlement_rows)
+    settlement_values.attrs["source"] = "synthetic"
 
     truth = {
         "models": models,
@@ -516,54 +518,22 @@ def write_synthetic_dataset(
     market: SyntheticMarket | None = None,
     verbose: bool = True,
 ) -> dict:
-    """Write a synthetic dataset in the layout the real pipeline produces.
-
-    After this, ``data_access.load_chain_catalog()`` and
-    ``load_settlement_values()`` work unchanged and ``02_project.ipynb``
-    runs end to end without any vendor data.
-    """
-    root = Path(root)
-    processed = root / "processed"
-    spx = processed / "SPX"
-
+    """Write simulated quotes and draws under a dedicated synthetic root."""
+    market = market or SyntheticMarket()
+    writer = DatasetWriter("synthetic", asdict(market), root)
     chains, settlement_values, truth = generate_sample(market)
-
-    frame = pd.concat(
-        [chain for _, chain in chains], ignore_index=True
-    )
-
-    catalog_rows = []
+    frame = pd.concat([chain for _, chain in chains], ignore_index=True)
     for (year, month), group in frame.groupby(
         [frame["data_date"].dt.year, frame["data_date"].dt.month], sort=True
     ):
-        year_dir = spx / str(int(year))
-        year_dir.mkdir(parents=True, exist_ok=True)
-        path = year_dir / f"spx_options_{int(year)}_{int(month):02d}.parquet"
-        group.to_parquet(path, index=False)
-
-        keys = group[
-            ["data_date", "expiration_date", "target_dte_days"]
-        ].drop_duplicates()
-        keys["parquet_path"] = catalog_path(path)
-        catalog_rows.append(keys)
-
-    catalog = pd.concat(catalog_rows, ignore_index=True).sort_values(
-        ["data_date", "expiration_date", "target_dte_days"], ignore_index=True
-    )
-
-    spx.mkdir(parents=True, exist_ok=True)
-    catalog.to_parquet(spx / "chain_catalog.parquet", index=False)
-
-    processed.mkdir(parents=True, exist_ok=True)
-    settlement_values.to_parquet(
-        processed / "cboe_spx_set_values.parquet", index=False
-    )
+        writer.month(year, month, group)
+    catalog = writer.publish(settlement_values)
 
     if verbose:
         print(
             f"{len(catalog):,} synthetic chains across "
             f"{catalog['expiration_date'].nunique()} expirations "
-            f"written under {spx}"
+            f"written under {writer.directory}"
         )
         print(f"True gamma used for the outcomes: {truth['gamma']}")
 
@@ -580,8 +550,8 @@ def _main(argv=None):
         description="Generate a synthetic SPX dataset the pipeline can run on."
     )
     parser.add_argument(
-        "--out", default=str(DATA_DIR),
-        help="Data directory to write under (default: the project's data/).",
+        "--out", default=str(dataset_root("synthetic")),
+        help="Data directory to write under (default: data/synthetic/).",
     )
     parser.add_argument(
         "--months", type=int, default=36, help="Number of expirations."

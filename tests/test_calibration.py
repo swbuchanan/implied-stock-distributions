@@ -4,9 +4,8 @@ A perfectly calibrated forecast of a random walk is simulated at 30, 60 and
 90 days for consecutive monthly expirations. At 60 and 90 days consecutive
 forecast windows share one or two months of path, so their PITs are
 correlated, and a nominal 5% test on every expiration rejects far more
-often than 5%. Thinned to every second (60 days) or third (90 days)
-expiration, the windows no longer overlap and each test rejects at about
-its nominal rate.
+often than 5%. The monthly simulation uses whole-month windows. Separate calendar
+fixtures test the irregular lengths of real months.
 """
 
 import numpy as np
@@ -16,7 +15,7 @@ from scipy import stats
 
 from implied_stock_distributions import stats as isd_stats
 
-TESTS = ("mean", "variance_ratio", "share_below_10pct")
+TESTS = ("mean", "squared_distance_ratio", "share_below_10pct")
 N_EXPIRATIONS = 162  # monthly expirations in the real sample's panel
 REPLICATES = 300
 
@@ -38,10 +37,9 @@ def _calibrated_panel(generator, n_expirations=N_EXPIRATIONS):
         frames.append(
             pd.DataFrame(
                 {
-                    "data_date": expirations - pd.Timedelta(days=horizon),
+                    "data_date": expirations - pd.DateOffset(months=months),
                     "expiration_date": expirations,
                     "target_dte_days": horizon,
-                    "actual_dte": horizon,
                     "pit_constrained": stats.norm.cdf(path / np.sqrt(months)),
                 }
             )
@@ -119,3 +117,65 @@ def test_overlapping_panels_reject_a_calibrated_forecast_too_often():
     assert rates[30][mean_test] < 0.10
     assert rates[90][mean_test] > 0.15
     assert rates[90][mean_test] > rates[60][mean_test] > rates[30][mean_test]
+
+
+@pytest.mark.parametrize("horizon, expected", [(30, 162), (60, 81), (90, 54)])
+def test_actual_third_friday_windows(horizon, expected):
+    dates = pd.date_range("2005-01-01", periods=162, freq="WOM-3FRI")
+    frame = pd.DataFrame([
+        (start, end, end + pd.Timedelta(days=1), horizon)
+        for end in dates
+        for start in pd.bdate_range(
+            end - pd.Timedelta(days=horizon + 10),
+            end - pd.Timedelta(days=horizon - 10),
+        )
+    ], columns=["data_date", "settlement_date", "expiration_date", "target_dte_days"])
+    frame["actual_dte"] = (frame["expiration_date"] - frame["data_date"]).dt.days
+    shuffled = frame.sample(frac=1, random_state=3)
+    panel = isd_stats.non_overlapping_panel(shuffled, horizon)
+    assert len(panel) == expected
+    assert (panel["data_date"] >= panel["settlement_date"].shift()).iloc[1:].all()
+    assert panel["actual_dte"].sub(horizon).abs().max() <= 10
+    audit = isd_stats.interval_summary(frame, horizon)
+    assert audit["before"]["overlaps"] > 0
+    assert audit["after"]["overlaps"] == 0
+    if horizon == 30:
+        assert panel.iloc[1].data_date == pd.Timestamp("2005-01-21")
+        assert panel.iloc[1].actual_dte == 28
+
+
+def test_keep_missing_pit_on_selected_row_and_break_ties_by_start():
+    frame = pd.DataFrame({
+        "data_date": pd.to_datetime(["2024-01-18", "2024-01-17", "2024-01-16"]),
+        "expiration_date": pd.Timestamp("2024-02-17"),
+        "settlement_date": pd.Timestamp("2024-02-16"),
+        "target_dte_days": 30,
+        "pit": [0.8, np.nan, 0.2],
+    })
+    for panel in (isd_stats.nearest_to_target(frame),
+                  isd_stats.non_overlapping_panel(frame, 30)):
+        assert panel.iloc[0].data_date == pd.Timestamp("2024-01-17")
+        assert np.isnan(panel.iloc[0].pit)
+    tied = isd_stats.non_overlapping_panel(frame.drop(index=1), 30)
+    assert tied.iloc[0].pit == 0.2
+
+
+def test_holiday_open_and_intraday_cutoff_with_missing_candidates():
+    frame = pd.DataFrame({
+        "data_date": pd.to_datetime([
+            "2022-03-15 16:00", "2022-04-14 09:00", "2022-04-14 16:00",
+            "2022-05-12 16:00", "2022-06-01 16:00",
+        ]),
+        "settlement_date": pd.to_datetime([
+            "2022-04-14 09:30", "2022-05-20 09:30", "2022-05-20 09:30",
+            "2022-06-17 09:30", "2022-06-17 09:30",
+        ]),
+        "target_dte_days": 30,
+        "key": np.arange(5),
+    })
+    frame["expiration_date"] = frame["settlement_date"].dt.normalize()
+    # April 14 (Good Friday adjustment) allows only the afternoon quote.
+    # Both June candidates fail, one for overlap and one for tolerance.
+    panel = isd_stats.non_overlapping_panel(frame, 30)
+    assert panel.key.tolist() == [0, 2]
+    assert panel.actual_dte.tolist() == [30, 36]
