@@ -1,4 +1,4 @@
-"""Locating, cataloguing and loading processed option chains.
+"""Cataloguing and loading processed option chains.
 
 The processed data are stored as one Parquet file per month, which is more
 than fits in memory at once. The catalogue records which chains live in
