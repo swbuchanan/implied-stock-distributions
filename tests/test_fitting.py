@@ -160,10 +160,11 @@ def test_constraint_bounds_describe_the_same_program():
     # Four boundary equalities, then convexity at every breakpoint.
     assert matrix.shape[0] == 4 + len(program["breakpoints"])
     assert np.all(lower <= upper)
-    assert int(np.sum(lower == upper)) == 4
+    assert int(np.sum(lower == upper)) == 6
     np.testing.assert_array_equal(lower[:4], [1.0, 0.0, -1.0, 0.0])
     np.testing.assert_array_equal(lower[4:], 0.0)
-    assert np.all(np.isinf(upper[4:]))
+    np.testing.assert_array_equal(upper[[4, -1]], 0.0)
+    assert np.all(np.isinf(upper[5:-1]))
 
 
 def test_the_minimal_constraint_set_implies_the_dropped_bounds():
@@ -280,3 +281,104 @@ def test_iv_baseline_uses_both_wings():
     strikes = result["observed_strikes"]
     assert strikes.min() < 0.75 * estimates["forward"]
     assert strikes.max() > 1.15 * estimates["forward"]
+
+
+def _legacy_bounds(program):
+    """Independent reconstruction of the full pre-simplification matrix."""
+    x = program["breakpoints"]
+    n = len(x)
+    matrix = np.vstack([
+        program[f"{name}_basis"] for name in ("value", "first", "second")
+    ])
+    lower = np.r_[np.maximum(1 - x, 0), -np.ones(n), np.zeros(n)]
+    upper = np.r_[np.ones(n), np.zeros(n), np.full(n, np.inf)]
+    upper[n - 1] = 0
+    upper[n] = -1
+    lower[2 * n - 1] = 0
+    upper[[2 * n, -1]] = 0
+    return matrix, lower, upper
+
+
+def _add_tick_puts(quotes, forward, discount):
+    import pandas as pd
+
+    first = 25 * np.ceil(0.30 * forward / 25)
+    strikes = np.arange(first, quotes.strike_price.min(), 25)
+    puts = pd.DataFrame({
+        "strike_price": strikes,
+        "put_call": "put",
+        "bid_price": 0.05,
+        "ask_price": 0.10,
+        "spread": 0.05,
+        "call_equivalent_price": 0.075 + discount * (forward - strikes),
+    })
+    return pd.concat([puts, quotes], ignore_index=True)
+
+
+@pytest.mark.parametrize("penalty", [10, 1000])
+@pytest.mark.parametrize("stressed", [False, True])
+def test_full_matrix_price_and_tail_moment_agreement(monkeypatch, penalty, stressed):
+    import pandas as pd
+
+    from implied_stock_distributions import fitting
+    from implied_stock_distributions.evaluation import common_strike_grid
+    from implied_stock_distributions.synthetic import SyntheticMarket, build_chain
+    from implied_stock_distributions.validation import risk_neutral_skewness
+
+    chain, _ = build_chain(
+        pd.Timestamp("2018-01-17"), pd.Timestamp("2018-02-16"), 30,
+        2700, 0.15, SyntheticMarket(), np.random.default_rng(42),
+    )
+    estimates, _ = estimate_forward_and_rate(chain)
+    forward, discount = estimates["forward"], estimates["discount_factor"]
+    quotes = select_call_equivalent_quotes(chain, forward, discount)
+    if stressed:
+        quotes = _add_tick_puts(quotes, forward, discount)
+
+    def solve():
+        fit = _fit(chain, quotes=quotes, roughness_penalty=penalty)
+        assert np.max(np.abs(fit["spline"].derivative(2)([0, fit["x_upper"]]))) < 1e-6
+        grid = common_strike_grid(forward, extra_points=fit["breakpoints"] * forward)
+        dist = construct_risk_neutral_distribution_from_spline(fit, strike_grid=grid)
+        skew = risk_neutral_skewness(dist["strike_grid"], dist["density"])
+        return dist["call_prices"] / (discount * forward), skew
+
+    prices, skew = solve()
+    monkeypatch.setattr(fitting, "constraint_bounds", _legacy_bounds)
+    old_prices, old_skew = solve()
+    np.testing.assert_allclose(prices, old_prices, atol=1e-8, rtol=0)
+    assert skew == pytest.approx(old_skew, abs=0.01)
+
+
+def test_backend_failure_is_a_labelled_chain_failure(monkeypatch):
+    import cvxpy as cp
+
+    from implied_stock_distributions.errors import SolverError, failure_reason
+
+    def fail(*args, **kwargs):
+        raise cp.error.SolverError("backend failed")
+
+    monkeypatch.setattr(cp.Problem, "solve", fail)
+    chain, _ = synthetic_chain(strike_step=50)
+    with pytest.raises(SolverError) as exc:
+        _fit(chain, roughness_penalty=10)
+    assert isinstance(exc.value.__cause__, cp.error.SolverError)
+    assert failure_reason(exc.value) == "solver_failure"
+
+
+@pytest.mark.parametrize("index", [0, 2, -3, 10])
+def test_bad_raw_solution_is_rejected_before_clipping(monkeypatch, index):
+    from implied_stock_distributions import fitting
+    from implied_stock_distributions.errors import SolverError
+
+    solve = fitting._solve_with_cvxpy
+
+    def corrupt(program, penalty):
+        coefficients, _, objective = solve(program, penalty)
+        coefficients[index] += 0.001
+        return coefficients, "optimal_inaccurate", objective
+
+    monkeypatch.setattr(fitting, "_solve_with_cvxpy", corrupt)
+    chain, _ = synthetic_chain(strike_step=50)
+    with pytest.raises(SolverError, match="Unverified"):
+        _fit(chain, roughness_penalty=10)

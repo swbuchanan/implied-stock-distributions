@@ -27,9 +27,8 @@ the drop rate is higher when VIX is high, the whole evaluation is
 conditioned on quiet markets and every tail conclusion weakens. That is the
 first thing an interviewer will ask about, and it is a groupby.
 
-Every fetch caches to Parquet under ``config.EXTERNAL_DIR``, so a re-run
-does not hit the network, and every function accepts a pre-loaded frame so
-the pipeline can be run entirely offline.
+Fetches cache only when given a path in the selected analysis run.
+Validation also accepts pre-loaded frames for offline use.
 """
 
 from __future__ import annotations
@@ -43,7 +42,6 @@ from .config import (
     CBOE_INDEX_HISTORY_URL,
     CBOE_SKEW_INDEX,
     CBOE_VIX_INDEX,
-    EXTERNAL_CACHE_PATHS,
     FRED_CSV_URL,
     FRED_SHORT_RATE_SERIES,
     SHILLER_SP500_CSV_URL,
@@ -96,8 +94,7 @@ def _read_csv(url: str, what: str) -> pd.DataFrame:
     except Exception as exc:  # noqa: BLE001 - the cause is reported verbatim
         raise ExternalDataUnavailable(
             f"Could not fetch {what} from {url} ({exc}). Download it by hand "
-            f"and pass it in, or place the cached Parquet where "
-            f"config.EXTERNAL_CACHE_PATHS expects it."
+            "and pass it in."
         ) from exc
 
 
@@ -122,7 +119,7 @@ def fetch_fred_series(series: str) -> pd.DataFrame:
 
 def fetch_short_rates(
     series=FRED_SHORT_RATE_SERIES,
-    cache_path=EXTERNAL_CACHE_PATHS["short_rate"],
+    cache_path=None,
 ) -> pd.DataFrame:
     """One- and three-month Treasury constant-maturity rates, wide by date.
 
@@ -166,18 +163,18 @@ def fetch_cboe_index(index: str, cache_path=None) -> pd.DataFrame:
     return _cached(cache_path, build)
 
 
-def fetch_skew_index(cache_path=EXTERNAL_CACHE_PATHS["skew"]) -> pd.DataFrame:
+def fetch_skew_index(cache_path=None) -> pd.DataFrame:
     """Cboe SKEW, daily since 1990."""
     return fetch_cboe_index(CBOE_SKEW_INDEX, cache_path)
 
 
-def fetch_vix(cache_path=EXTERNAL_CACHE_PATHS["vix"]) -> pd.DataFrame:
+def fetch_vix(cache_path=None) -> pd.DataFrame:
     """Cboe VIX, daily since 1990."""
     return fetch_cboe_index(CBOE_VIX_INDEX, cache_path)
 
 
 def fetch_dividend_yield(
-    cache_path=EXTERNAL_CACHE_PATHS["dividend_yield"],
+    cache_path=None,
 ) -> pd.DataFrame:
     """Monthly S&P 500 trailing dividend yield from Shiller's series."""
     def build():

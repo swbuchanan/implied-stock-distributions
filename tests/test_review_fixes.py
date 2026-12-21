@@ -261,9 +261,9 @@ def test_pit_p_values_are_suppressed_when_parameters_were_fitted():
     honest = isd_stats.pit_calibration(values)
     in_sample = isd_stats.pit_calibration(values, parameters_estimated=1)
 
-    assert honest["p_values_valid"]
-    assert not in_sample["p_values_valid"]
-    for name in ("mean", "variance_ratio", "share_below_10pct"):
+    assert honest["p_values_reported"]
+    assert not in_sample["p_values_reported"]
+    for name in ("mean", "squared_distance_ratio", "share_below_10pct"):
         assert np.isfinite(honest[f"{name}_p_value"]), name
         assert np.isnan(in_sample[f"{name}_p_value"]), name
         # The point estimate is unchanged; only its p-value is withheld.

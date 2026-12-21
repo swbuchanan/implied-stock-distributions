@@ -120,3 +120,33 @@ def test_a_relative_path_outside_the_project_is_stored_absolute(tmp_path, monkey
     expected = tmp_path.resolve() / "alt" / "processed" / "SPX" / "chain.parquet"
     assert stored == str(expected)
     assert resolve_parquet_path(stored) == expected
+
+
+def test_demo_scores_and_cached_predictions_share_chronological_order():
+    from implied_stock_distributions.demo import score_chains
+
+    generator = np.random.default_rng(3)
+    market = SyntheticMarket(stale_quote_share=0, wide_quote_share=0)
+    chains, models = [], {}
+    for date, expiry, horizon in [
+        ("2019-05-17", "2019-06-21", 30),
+        ("2019-05-15", "2019-07-19", 60),
+        ("2019-05-15", "2019-06-21", 30),
+    ]:
+        key = pd.Timestamp(date), pd.Timestamp(expiry), horizon
+        chain, models[key] = build_chain(*key, 2850, 0.15, market, generator)
+        chains.append((key, chain))
+
+    scores, cache, failures = score_chains(
+        chains, {(2019, 6): 2910, (2019, 7): 2920}, models, 100, verbose=False
+    )
+    assert failures.empty
+    assert scores.target_dte_days.tolist() == [30, 60, 30]
+    assert scores.data_date.is_monotonic_increasing
+    for row, item in zip(scores.itertuples(), cache, strict=True):
+        assert row.data_date == item["data_date"]
+        assert row.target_dte_days == item["target_dte"]
+        assert row.realized_value == item["realized_value"]
+        assert abs(row.grid_mean_error) < 1e-4
+        assert row.max_boundary_error < 1e-7
+        assert np.isfinite(row.max_standardized_residual)

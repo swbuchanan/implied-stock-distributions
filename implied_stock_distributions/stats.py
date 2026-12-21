@@ -25,17 +25,11 @@ cannot hide.
 per outcome.** All three horizons of one expiration are scored against the
 same SET print, so their PITs are strongly dependent and a KS or chi-square
 p-value computed across them is anti-conservative by roughly ``sqrt(3)``.
-The number that governs the whole project is the count of distinct
-expirations -- fourteen analysis years at twelve monthly expirations each,
-so of order 170. ``effective_sample_size`` reports the count.
+Distinct expirations count outcomes, without establishing independence.
 
-**One horizon per expiration is still overlapping beyond thirty days.**
-The ninety-day forecasts of consecutive monthly expirations share two months
-of index path, so their PITs are correlated and a nominal 5% test of a
-calibrated forecast rejects about a quarter of the time.
-``one_per_expiration`` keeps one horizon's row per expiration;
-``non_overlapping_panel`` thins it to every second expiration at sixty days
-and every third at ninety, which is the panel ``pit_calibration`` assumes.
+Even consecutive thirty-day windows can overlap in a four-week month.
+``non_overlapping_panel`` compares each quote with the previous retained
+settlement. Regimes and estimation choices can still link the forecasts.
 """
 
 from __future__ import annotations
@@ -46,7 +40,12 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from .config import BOOTSTRAP_RANDOM_STATE, BOOTSTRAP_REPLICATES, DM_LAG_BY_HORIZON
+from .config import (
+    BOOTSTRAP_RANDOM_STATE,
+    BOOTSTRAP_REPLICATES,
+    DM_LAG_BY_HORIZON,
+    TARGET_DTE_TOLERANCE_DAYS,
+)
 
 # Average calendar days between consecutive standard monthly expirations.
 DAYS_PER_MONTH = 365.25 / 12
@@ -61,6 +60,7 @@ __all__ = [
     "one_per_expiration",
     "months_spanned",
     "non_overlapping_panel",
+    "interval_summary",
     "effective_sample_size",
     "pit_calibration",
     "skill_score",
@@ -263,44 +263,34 @@ def block_bootstrap_mean(
 # Reducing the overlapping panel to something that can be tested
 # --------------------------------------------------------------------------
 
+def _intervals(frame, expiration_column, actual_column):
+    """Use settlement dates, with expiration as a proxy for date-only fixtures."""
+    frame = frame.copy()
+    end = "settlement_date" if "settlement_date" in frame else expiration_column
+    start = pd.to_datetime(frame["data_date"])
+    stop = pd.to_datetime(frame[end])
+    if start.isna().any() or stop.isna().any():
+        raise ValueError("Missing forecast start or settlement")
+    frame[actual_column] = (stop.dt.normalize() - start.dt.normalize()).dt.days
+    return frame, start, stop
+
+
 def nearest_to_target(
     frame: pd.DataFrame,
     group_columns=("expiration_date", "target_dte_days"),
     horizon_column: str = "target_dte_days",
     actual_column: str = "actual_dte",
 ) -> pd.DataFrame:
-    """One row per group, the one whose realised DTE is nearest its target.
-
-    The previous selection sorted by observation date and took ``.last()``,
-    which systematically picks the *shortest* actual DTE in each bucket:
-    the last date on which a given expiration is still the nearest one to
-    the thirty-day target is the date closest to expiry. The thirty-day PIT
-    sample therefore sat at the twenty-day end of a bucket documented as
-    spanning twenty to forty days, and CRPS scales roughly with the square
-    root of maturity, so that is not a neutral choice.
-
-    Choosing the observation nearest the target is neutral, and it is what
-    the horizon label claims.
-    """
-    frame = frame.copy()
-
-    if actual_column not in frame.columns:
-        frame[actual_column] = (
-            pd.to_datetime(frame["expiration_date"])
-            - pd.to_datetime(frame["data_date"])
-        ).dt.days
-
+    """Keep a whole row per group. Earlier starts win equal-distance ties."""
+    frame, start, _ = _intervals(frame, group_columns[0], actual_column)
     distance = (frame[actual_column] - frame[horizon_column]).abs()
-    frame = frame.assign(_distance_to_target=distance)
-
-    selected = (
-        frame.sort_values(["_distance_to_target", "data_date"], kind="stable")
-        .groupby(list(group_columns), as_index=False, sort=False)
-        .first()
-        .drop(columns="_distance_to_target")
+    return (
+        frame.assign(_distance=distance, _start=start)
+        .sort_values(["_distance", "_start"], kind="stable")
+        .drop_duplicates(list(group_columns))
+        .drop(columns=["_distance", "_start"])
+        .sort_values(list(group_columns), ignore_index=True)
     )
-
-    return selected.sort_values(list(group_columns)).reset_index(drop=True)
 
 
 def one_per_expiration(
@@ -310,49 +300,17 @@ def one_per_expiration(
     expiration_column: str = "expiration_date",
     actual_column: str = "actual_dte",
 ) -> pd.DataFrame:
-    """One horizon's forecasts, one row per distinct expiration.
-
-    Grouping by ``(expiration_date, target_dte_days)`` leaves three rows per
-    outcome, because the 30-, 60- and 90-day forecasts of one expiration are
-    all scored against the same SET print. Keeping one horizon removes that
-    dependence.
-
-    ``horizon`` is required. Without it the old default kept, per
-    expiration, the row nearest its own target across all horizons, and
-    since the 30- and 60-day chains both sit on their targets and ties went
-    to the earlier date, that "pooled" panel was in practice a 60-day panel.
-
-    The panel this returns is still not independent beyond thirty days: the
-    ninety-day forecasts of consecutive monthly expirations share two months
-    of index path. ``non_overlapping_panel`` thins it to forecasts whose
-    windows do not overlap; use that for anything with a p-value.
-    """
-    frame = frame.copy()
-
-    if actual_column not in frame.columns:
-        frame[actual_column] = (
-            pd.to_datetime(frame[expiration_column])
-            - pd.to_datetime(frame["data_date"])
-        ).dt.days
-
-    frame = frame.loc[frame[horizon_column].astype(int).eq(int(horizon))]
+    """Nearest observation for one horizon. Its windows may still overlap."""
+    frame = frame.loc[frame[horizon_column].eq(horizon)]
     if frame.empty:
         raise ValueError(f"No observations at the {horizon}-day horizon.")
-
     return nearest_to_target(
-        frame,
-        group_columns=(expiration_column,),
-        horizon_column=horizon_column,
-        actual_column=actual_column,
+        frame, (expiration_column,), horizon_column, actual_column
     )
 
 
 def months_spanned(horizon: int) -> int:
-    """Monthly expirations a forecast window covers: 1, 2 and 3 at 30, 60, 90.
-
-    Two forecasts of the same horizon overlap unless their expirations are
-    at least this many months apart.
-    """
+    """Desired cadence in months. Actual window lengths vary."""
     return max(1, round(int(horizon) / DAYS_PER_MONTH))
 
 
@@ -362,41 +320,77 @@ def non_overlapping_panel(
     horizon_column: str = "target_dte_days",
     expiration_column: str = "expiration_date",
     actual_column: str = "actual_dte",
+    tolerance: int = TARGET_DTE_TOLERANCE_DAYS,
 ) -> pd.DataFrame:
-    """Forecasts of one horizon whose windows share no index path.
+    """Select the nearest eligible quote after the previous retained SET.
 
-    Within a horizon consecutive monthly expirations resolve against
-    different prints, but at sixty and ninety days their forecast windows
-    overlap: the ninety-day forecasts for March and April share two months
-    of path. Their PITs are then positively correlated (lag-one correlation
-    near 0.5 at sixty days and 0.65 at ninety), and a nominal 5% test of a
-    perfectly calibrated forecast rejects about 16% and 24% of the time.
-
-    This keeps every ``months_spanned(horizon)``-th expiration -- every one
-    at thirty days, every second at sixty, every third at ninety -- walking
-    forward in calendar months, so a gap in the sample (an excluded year)
-    restarts the count rather than shifting it.
+    Compare timestamps directly. With daily inputs the quote is at the close
+    and SET at the open, so a same-day quote is eligible. DTE is in calendar
+    days, separate from the pricing clock. Never fill missing forecasts from
+    a different row. Selection among successful quotes is retrospective.
     """
-    panel = one_per_expiration(
-        frame, horizon,
-        horizon_column=horizon_column,
-        expiration_column=expiration_column,
-        actual_column=actual_column,
+    candidates = frame.loc[frame[horizon_column].eq(horizon)]
+    if candidates.empty:
+        raise ValueError(f"No observations at the {horizon}-day horizon.")
+    rows, starts, stops = _intervals(candidates, expiration_column, actual_column)
+    distance = (rows[actual_column] - horizon).abs()
+    # Sort once, then the first eligible position per month wins.
+    ordered = rows.assign(_stop=stops, _distance=distance, _start=starts).sort_values(
+        ["_stop", "_distance", "_start", expiration_column], kind="stable"
+    )
+    step = months_spanned(horizon)
+    previous = None
+    next_month = 0
+    keep = []
+    for i, (end, gap, start) in enumerate(
+        ordered[["_stop", "_distance", "_start"]].itertuples(index=False, name=None)
+    ):
+        month = end.year * 12 + end.month
+        if month < next_month or gap > tolerance or start >= end:
+            continue
+        if previous is not None and start < previous:
+            continue
+        keep.append(i)
+        previous = end
+        next_month = month + step
+
+    return (
+        ordered.iloc[keep]
+        .drop(columns=["_stop", "_distance", "_start"])
+        .reset_index(drop=True)
     )
 
-    step = months_spanned(horizon)
-    expirations = pd.to_datetime(panel[expiration_column])
-    months = (expirations.dt.year * 12 + expirations.dt.month).to_numpy()
 
-    order = np.argsort(months, kind="stable")
-    keep = np.zeros(len(panel), dtype=bool)
-    next_allowed = -np.inf
-    for index in order:
-        if months[index] >= next_allowed:
-            keep[index] = True
-            next_allowed = months[index] + step
+def interval_summary(frame, horizon):
+    """Audit the previous month-only cadence against actual selected windows."""
+    # The old notebook selected by expiration label (sometimes Saturday).
+    # Measure both sets of intervals against the actual settlement.
+    legacy = frame.copy()
+    if "settlement_date" in legacy:
+        legacy = legacy.rename(columns={"settlement_date": "_actual_end"})
+    nearest = one_per_expiration(legacy, horizon)
+    nearest = nearest.rename(columns={"_actual_end": "settlement_date"})
+    nearest, _, _ = _intervals(nearest, "expiration_date", "actual_dte")
+    before = []
+    next_month = 0
+    for i, label in enumerate(nearest["expiration_date"]):
+        month = label.year * 12 + label.month
+        if month >= next_month:
+            before.append(i)
+            next_month = month + months_spanned(horizon)
 
-    return panel.loc[keep].reset_index(drop=True)
+    def summarize(panel):
+        ends = panel.get("settlement_date", panel["expiration_date"])
+        return {
+            "n": len(panel),
+            "overlaps": int((panel["data_date"] < ends.shift()).sum()),
+            "mean_dte": panel["actual_dte"].mean(),
+        }
+
+    return {
+        "before": summarize(nearest.iloc[before]),
+        "after": summarize(non_overlapping_panel(frame, horizon)),
+    }
 
 
 def effective_sample_size(
@@ -405,8 +399,7 @@ def effective_sample_size(
 ) -> dict:
     """Row count against the count of distinct outcomes behind it.
 
-    Worth printing early and once: everything downstream is governed by the
-    number of distinct expirations, not by the number of chains.
+    Distinct labels alone cannot establish an effective independent sample size.
     """
     return {
         "rows": int(len(frame)),
@@ -427,31 +420,14 @@ def pit_calibration(
     confidence: float = 0.95,
     parameters_estimated: int = 0,
 ) -> dict:
-    """Three targeted calibration numbers, each naming an economic quantity.
+    """Compare PIT location, squared distance from 1/2 and left-tail share.
 
-    Calibrated forecasts produce uniform PITs. An omnibus test (KS or
-    chi-square) says only that something is wrong; these three say what,
-    and in the direction a risk premium predicts.
-
-    * **Location: the mean PIT.** It is 1/2 for a calibrated forecast.
-      Above 1/2 means outcomes land high in the forecast distribution --
-      the direction of a positive equity risk premium.
-    * **Width: the variance of the PIT about 1/2.** It is 1/12 for a
-      calibrated forecast. Below 1/12 means outcomes cluster in the middle,
-      so the forecast is too wide -- the direction of a variance risk
-      premium. Reported as the ratio to 1/12.
-    * **Left tail: the share of outcomes in the lowest decile.** It is 10%
-      for a calibrated forecast. Below 10% means the forecast puts too much
-      mass on crashes -- the direction of a crash risk premium. Reported
-      with an exact (Clopper-Pearson) binomial interval and an exact
-      two-sided binomial p-value.
-
-    The location and width tests are t-tests with standard errors estimated
-    from the sample rather than taken from the uniform null. That keeps each
-    one about its own target: a forecast that is only too narrow has
-    PITs with more spread than 1/12, and a null standard error would let
-    that leak into the location test. All three assume independent
-    observations: pass a panel from ``non_overlapping_panel``.
+    Uniform benchmarks are 1/2, 1 and 10%. The second statistic is
+    12 E[(U - 1/2)^2], including both dispersion and squared location error.
+    None identifies an economic premium. The first two tests use approximate
+    t references and can over-reject in small samples. The tail test and
+    Clopper-Pearson interval use a binomial model. All assume independent
+    trials, which disjoint forecast windows alone cannot guarantee.
 
     If the forecast was tuned on these same observations -- as the
     CRRA-tilted density is, since gamma minimises the score on them -- the
@@ -479,9 +455,9 @@ def pit_calibration(
     mean_p = two_sided(mean - 0.5, mean_se)
 
     squared_deviation = 12.0 * (values - 0.5) ** 2
-    variance_ratio = float(squared_deviation.mean())
-    variance_ratio_se = float(squared_deviation.std(ddof=1) / np.sqrt(n))
-    variance_p = two_sided(variance_ratio - 1.0, variance_ratio_se)
+    squared_distance_ratio = float(squared_deviation.mean())
+    squared_distance_ratio_se = float(squared_deviation.std(ddof=1) / np.sqrt(n))
+    distance_p = two_sided(squared_distance_ratio - 1.0, squared_distance_ratio_se)
 
     # Clopper-Pearson: the exact interval, in its closed beta-quantile form.
     in_lowest_decile = int(np.sum(values < 0.1))
@@ -498,7 +474,7 @@ def pit_calibration(
 
     in_sample = int(parameters_estimated) > 0
     if in_sample:
-        mean_p = variance_p = tail_p = float("nan")
+        mean_p = distance_p = tail_p = float("nan")
         tail_lower = tail_upper = float("nan")
 
     return {
@@ -506,16 +482,16 @@ def pit_calibration(
         "mean": mean,
         "mean_standard_error": mean_se,
         "mean_p_value": mean_p,
-        "variance_ratio": variance_ratio,
-        "variance_ratio_standard_error": variance_ratio_se,
-        "variance_ratio_p_value": variance_p,
+        "squared_distance_ratio": squared_distance_ratio,
+        "squared_distance_ratio_standard_error": squared_distance_ratio_se,
+        "squared_distance_ratio_p_value": distance_p,
         "share_below_10pct": in_lowest_decile / n,
         "share_below_10pct_lower": tail_lower,
         "share_below_10pct_upper": tail_upper,
         "share_below_10pct_p_value": tail_p,
         "confidence": confidence,
         "parameters_estimated": int(parameters_estimated),
-        "p_values_valid": not in_sample,
+        "p_values_reported": not in_sample,
     }
 
 

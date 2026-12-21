@@ -25,13 +25,14 @@ How to read it:
 
 - Both option-implied densities beat a lognormal at the at-the-money volatility, which has no skew; the smile carries real information.
 - The shape-constrained fit beats the implied-volatility baseline by about 1% of the score.
-  The block bootstrap over expirations puts the difference at 0.00036 with a 95% interval of [0.00023, 0.00048], so it is small but not noise.
+  The block bootstrap over expirations puts the difference at 0.00036 with a 95% interval of [0.00023, 0.00048], conditional on independent expiration months.
+  Adjacent months can share path increments.
 - The CRRA tilt is not identified: the best risk aversion is about 1.6, but the 95% interval covers the whole grid from 0 to 5.
   The synthetic demo's interval also covers the whole grid, which points to CRPS as the estimator rather than the data, though the demo's gamma check is not a clean known-truth test (see section 3.5 of the [review](docs/review-2026-11.md)).
 
-- Calibration: on the 30-day panel, the only one whose forecast windows do not overlap, the risk-neutral density was not detectably miscalibrated (mean PIT 0.529, 9.9% of outcomes in the lowest decile, KS p = 0.10).
-  That run's 60- and 90-day tests used overlapping windows, which make a nominal 5% test reject a calibrated forecast 16% and 24% of the time, so their p-values are not valid.
-  The notebook now thins those horizons to non-overlapping forecasts and reports the mean PIT, the PIT variance and the lowest-decile share separately; those numbers replace these on the next run.
+- The historical 30-day panel reported a mean PIT of 0.529, 9.9% of outcomes in the lowest decile and KS p = 0.10.
+  Even consecutive 30-day forecasts can overlap.
+  All three horizons need a licensed rerun to establish overlap counts and interpret calibration.
 
 The conclusion cell of the notebook renders these numbers from the results it has just computed.
 Cells changed since that run still show its output and say so.
@@ -49,7 +50,7 @@ uv run python -m implied_stock_distributions.demo
 ```
 
 The demo takes under two minutes.
-It runs the whole pipeline on synthetic chains, choosing the roughness penalty by the same cross-validation as the notebook, and prints the scores, the baseline's smile diagnostics, the inference, the calibration tests and the estimated gamma against the one used to draw the outcomes.
+It runs the whole pipeline on synthetic chains, choosing the roughness penalty by the same cross-validation as the notebook, and prints the paired scores, the baseline's smile diagnostics, the interval audit, the calibration tests and the estimated gamma against the one used to draw the outcomes.
 It writes `figures/synthetic_demo.png`:
 
 ![Synthetic demonstration](figures/synthetic_demo.png)
@@ -59,20 +60,39 @@ The shape-constrained fit's mean CRPS is indistinguishable from the true density
 Its median L¹ distance from the true density is 0.04 against 0.11 for the implied-volatility baseline.
 The baseline's fits are bad on a large share of chains, not occasionally: its smile has a median of 12 knots at 30 days, and more than 10% negative mass is clipped on 45% of chains, which pushes its mean distance to twelve times the constrained fit's.
 
-To write a synthetic dataset that the analysis notebook loads unchanged:
+To use simulated data in the analysis notebook, start a fresh Jupyter server with the dataset selected in its environment.
 
 ```bash
 uv run python -m implied_stock_distributions.synthetic
-uv run jupyter lab notebooks/02_project.ipynb
+ISD_DATASET=synthetic uv run jupyter lab notebooks/02_project.ipynb
 ```
 
-The numbers it produces describe the synthetic market, not SPX.
+The generator writes to `data/synthetic/`.
+Use `--out` for a separate empty directory or a previous synthetic build.
+The analysis uses the default root and skips external comparisons on simulated data.
 
 ## Running on the real data
 
 You need daily SPX option-chain CSVs at `data/raw/SPX/<year>/*.csv`, with columns `OptionKey`, `Symbol`, `DataDate`, `ExpirationDate`, `PutCall`, `StrikePrice`, `BidPrice`, `AskPrice`, `BidSize`, `AskSize`, `LastPrice`, `Volume`, `OpenInterest` and `UnderlyingPrice`.
-Run `notebooks/01_processing.ipynb` (raw CSVs to monthly Parquet, plus the Cboe settlement values), then `notebooks/02_project.ipynb` (the analysis).
-The external validation series (FRED short rates, Shiller dividends, Cboe SKEW and VIX) are downloaded on first use and cached under `data/external/`.
+Start a fresh server with the licensed dataset selected.
+
+```bash
+ISD_DATASET=licensed uv run jupyter lab notebooks/01_processing.ipynb
+```
+
+Run the processing notebook first.
+It writes monthly Parquet files to a new build in `data/licensed/`, downloads fresh Cboe SET values and publishes the manifest when complete.
+Then run `notebooks/02_project.ipynb` in that server.
+Restart the server and kernel when changing datasets.
+
+Each dataset's `manifest.json` identifies the current build, its source and settlement convention, date ranges, settings, code fingerprints, seed or input fingerprints, and file counts and hashes.
+The loader checks the catalogue, its monthly files and SET together.
+A mismatched file or stale chain key stops the run.
+Rebuild from source to migrate old `data/processed/` files.
+Neither workflow reads them.
+Each analysis stores its input manifest, penalty, scores, predictions and interval audit under `data/cache/<source>/<build>/<run>/`.
+The licensed run also caches FRED, Shiller, SKEW and VIX there.
+Earlier builds and runs remain on disk.
 
 ## Layout
 
@@ -91,7 +111,8 @@ implied_stock_distributions/
     validation.py    outputs checked against published external series
     synthetic.py     synthetic chains with a known true density
     demo.py          the whole pipeline on synthetic data
-    data_access.py   locating, cataloguing and loading processed chains
+    datasets.py      source manifests, verified inputs and run caches
+    data_access.py   cataloguing and loading processed chains
     plotting.py      the figures used in the notebook
 notebooks/
     01_processing.ipynb   raw CSVs to monthly Parquet, plus settlement values
@@ -104,7 +125,11 @@ docs/
 ## What is worth looking at
 
 **The fit is a probability distribution by construction, and says so.**
-The fitted call-price curve is a convex curve pinned at both ends: the boundary conditions `g(0) = 1`, `g'(0) = -1`, `g(x_max) = 0`, `g'(x_max) = 0` and `g'' >= 0` are the only constraints, and every other no-arbitrage bound follows from them.
+The fitted call-price curve is a convex curve pinned at both ends: the boundary conditions `g(0) = 1`, `g'(0) = -1`, `g(x_max) = 0`, `g'(x_max) = 0` and `g'' >= 0` imply the interior slope and price bounds for one expiration.
+For comparability with earlier fits we also impose zero density at both support endpoints.
+This extra tail assumption affects full-support log skewness, especially with cheap puts far below the forward.
+The solver checks raw constraints and finite pricing residuals before clipping numerical noise.
+Grid mass and mean errors are reported separately.
 The boundary conditions also imply two exact identities: the fitted density integrates to one, and its mean equals the forward implied by put–call parity.
 Both are reported on every chain as correctness checks rather than imposed by renormalising afterwards.
 
@@ -113,13 +138,24 @@ The implied-volatility baseline uses the same out-of-the-money quotes, the same 
 
 **The free parameter is selected, not chosen.**
 The roughness penalty is set by leave-out-every-fifth-strike cross-validation on out-of-sample pricing error, measured in half-spreads, and passed explicitly to every fit.
-Nothing about the realised outcome enters, so the selection is independent of the evaluation.
+Selection uses quotes throughout the evaluation period and excludes realised outcomes.
 The headline results are re-run at every penalty the cross-validation cannot tell apart.
 
-**The comparisons carry honest standard errors.**
-Each expiration is forecast on about twenty-one consecutive trading days, and all three horizons of one expiration are scored against the same settlement print, so several thousand chains are only 170 independent outcomes.
-Differences in mean score are tested with Diebold–Mariano using a Newey–West variance, and with a bootstrap over whole expiration months.
-Calibration is tested per horizon on forecasts whose windows do not overlap, with three numbers that each name a risk premium: the mean PIT (equity), its variance (variance) and the share of outcomes in the lowest decile (crash).
+**Forecast windows can overlap even at 30 days.**
+The historical sample contains 170 distinct expiration labels.
+Dependence can persist across them.
+The paired score comparison uses an approximate row-based Newey–West lag and a bootstrap that resamples expiration months separately.
+For calibration the selector keeps the monthly, two-month or three-month cadence where possible.
+It compares the next quote time to the previous retained settlement and chooses the nearest eligible whole row within ten calendar days of target.
+With daily data, the opening SET precedes the same day's closing quote.
+Actual DTE uses settlement, including holiday adjustments and legacy Saturday labels.
+
+The primary diagnostic is the 30-day constrained mean PIT. The other 26 comparisons are exploratory.
+The uniform targets are 0.5 for the mean, 1 for the squared distance ratio `12 E[(U − 0.5)²]`, and 10% for the lowest-decile share.
+Location shifts also affect squared distance.
+None of the three identifies a particular premium.
+Disjoint windows leave possible dependence through regimes, tuning and selection.
+The tests assume independence and the t approximations can be unreliable on short panels.
 
 **The outputs are checked against series the pipeline never sees.**
 The short rate and dividend yield implied by the parity regression are compared with FRED and Shiller data, and the risk-neutral skewness with Cboe's SKEW index (not yet like-for-like; see section 3.1 of the [review](docs/review-2026-11.md)).
@@ -131,7 +167,8 @@ Years whose vendor files carry too many indistinguishable duplicate option keys 
 Excluding 2020 removes the most informative regime in the sample for tail behaviour, and recovering it would be worth more than any modelling change.
 
 Only standard monthly, AM-settled expirations are used, because those are the ones that settle against SET, the realised value everything is scored against.
-Time to expiry is measured to the Thursday close, since the settlement print comes from Friday's opening auction.
+The pricing clock uses a one-calendar-day adjustment for AM settlement.
+Forecast intervals run through the settlement opening.
 
 ## Limitations
 
