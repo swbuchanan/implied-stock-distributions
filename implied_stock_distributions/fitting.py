@@ -427,17 +427,13 @@ def _verify_solution(program, coefficients):
     return diagnostics
 
 
-def solve_call_spline_program(
-    program: dict, roughness_penalty: float, *, return_diagnostics: bool = False
-):
-    """Return verified coefficients, status, objective and optionally diagnostics."""
+def solve_call_spline_program(program: dict, roughness_penalty: float):
+    """Return verified coefficients, status, objective and raw diagnostics."""
     if roughness_penalty < 0:
         raise ValueError("roughness_penalty must be non-negative.")
     solution = _solve_with_cvxpy(program, roughness_penalty)
     diagnostics = _verify_solution(program, solution[0])
-    if return_diagnostics:
-        return (*solution, diagnostics)
-    return solution
+    return (*solution, diagnostics)
 
 
 # --------------------------------------------------------------------------
@@ -552,7 +548,7 @@ def fit_shape_constrained_call_spline(
     )
 
     coefficients, status, objective_value, diagnostics = solve_call_spline_program(
-        program, roughness_penalty, return_diagnostics=True
+        program, roughness_penalty
     )
 
     spline = BSpline(

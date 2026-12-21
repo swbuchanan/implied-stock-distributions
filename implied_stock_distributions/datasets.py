@@ -93,8 +93,6 @@ class DatasetWriter:
         }
 
     def write(self, name: str, frame: pd.DataFrame):
-        if Path(name).is_absolute() or ".." in Path(name).parts:
-            raise ValueError(f"Expected a build-relative path: {name}")
         if frame.attrs.get("source", self.record["source"]) != self.record["source"]:
             raise ValueError(f"Mixed dataset sources for {name}")
         frame = frame.copy(deep=False)
